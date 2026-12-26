@@ -3,6 +3,9 @@
 #include <SPI.h>
 #include <math.h>
 #include <stdio.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
 
 #define TFT_CS   5
 #define TFT_DC   16
@@ -15,7 +18,7 @@ struct Theme {
   uint16_t bg, thinRoad, boldRoad, route, text;
   const char *name;
 };
-Theme lightTheme, darkTheme;
+Theme lightTheme;
 
 // ---------- Road width (pixel) ----------
 const int THIN_W  = 3;
@@ -42,15 +45,19 @@ struct MapViewport {
     const float east = point.x - originX;
     const float north = point.y - originY;
     const float radians = headingDegrees * PI / 180.0f;
-    // Rotate the world by the inverse of the car heading so heading points up.
+    // Rotate the map by -heading in compass space. The car's forward bearing
+    // therefore remains straight up while the road geometry turns underneath.
     const float eastOnScreen = east * cosf(radians) - north * sinf(radians);
     const float northOnScreen = east * sinf(radians) + north * cosf(radians);
-    screenX = centerX + lround(eastOnScreen / metersPerPixel);
-    screenY = carY - lround(northOnScreen / metersPerPixel);
+    screenX = centerX + lroundf(eastOnScreen / metersPerPixel);
+    screenY = carY - lroundf(northOnScreen / metersPerPixel);
   }
 };
 
 MapViewport viewport = {1.25f, 120, 196, 0.0f, 0.0f, 0.0f};
+float carMapX = 0.0f;
+float carMapY = 0.0f;
+float carHeadingDegrees = 0.0f;
 
 const uint8_t MAX_ROADS = 24;
 const uint8_t MAX_ROAD_POINTS = 24;
@@ -66,107 +73,142 @@ uint8_t receivedRoadCount = 0;
 uint8_t receivedRouteCount = 0;
 bool receivingMap = false;
 bool receivedMapComplete = false;
-char serialBuffer[384];
-size_t serialLength = 0;
-bool serialOverflow = false;
+struct LineInput {
+  char buffer[384];
+  size_t length = 0;
+  bool overflow = false;
+};
+LineInput serialInput;
+LineInput networkInput;
+bool replyOverTcp = false;
+bool positionDirty = false;
 
-const MapPoint bold1[] = {{-150,-45}, {-60,-25}, {0,-15}, {150,10}};
-const MapPoint bold2[] = {{0,-145}, {0,-15}, {10,70}, {65,115}, {75,165}};
-const MapPoint bold3[] = {{-150,95}, {-75,75}, {10,70}, {150,65}};
-const MapPoint thin1[] = {{-100,165}, {-75,75}, {-60,-25}, {-85,-145}};
-const MapPoint thin2[] = {{-150,25}, {-70,25}, {5,10}};
-const MapPoint thin3[] = {{65,115}, {95,165}};
-const MapPoint thin4[] = {{80,65}, {85,-10}, {100,-145}};
-const MapPoint thin5[] = {{-150,-115}, {-80,-110}, {0,-105}, {95,-110}, {150,-100}};
-const MapPoint thin6[] = {{-75,135}, {-15,130}, {70,140}};
-const MapPoint thin7[] = {{-15,130}, {-20,85}};
-const MapPoint route[] = {{0,0}, {0,70}, {65,115}, {72,145}};
+WebServer setupServer(3333);
+Preferences preferences;
+WiFiClient phoneClient;
+String savedSsid;
+String savedPassword;
+bool portalActive = false;
+bool stationWasConnected = false;
+bool tcpWasConnected = false;
+uint32_t wifiStartedAt = 0;
+uint32_t lastTcpAttemptAt = 0;
 
-#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    Serial.printf("Wi-Fi event: station disconnected, reason=%u\n",
+                  info.wifi_sta_disconnected.reason);
+  } else if (event == ARDUINO_EVENT_WIFI_STA_CONNECTED) {
+    Serial.println("Wi-Fi event: station associated with hotspot");
+  } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+    Serial.print("Wi-Fi event: got IP ");
+    Serial.println(WiFi.localIP());
+  }
+}
 
-// Thick polyline with round joints, projected from local metres to pixels.
-void thickPath(const MapPoint *points, int count, int width, uint16_t color) {
+// Draw map geometry into either the full display or a small car repaint patch.
+void thickPath(Adafruit_GFX &surface, const MapPoint *points, int count,
+               int width, uint16_t color, int16_t offsetX = 0, int16_t offsetY = 0) {
   const float radius = width / 2.0f;
   for (int i = 0; i < count - 1; i++) {
     int16_t x0, y0, x1, y1;
     viewport.project(points[i], x0, y0);
     viewport.project(points[i + 1], x1, y1);
+    x0 -= offsetX; y0 -= offsetY;
+    x1 -= offsetX; y1 -= offsetY;
 
-    float dx = x1 - x0, dy = y1 - y0;
-    float length = sqrt(dx * dx + dy * dy);
+    const float dx = x1 - x0, dy = y1 - y0;
+    const float length = sqrtf(dx * dx + dy * dy);
     if (length == 0) continue;
-    int ox = lround(-dy / length * radius);
-    int oy = lround(dx / length * radius);
-
-    tft.fillTriangle(x0 + ox, y0 + oy, x0 - ox, y0 - oy, x1 + ox, y1 + oy, color);
-    tft.fillTriangle(x0 - ox, y0 - oy, x1 - ox, y1 - oy, x1 + ox, y1 + oy, color);
-    tft.fillCircle(x0, y0, width / 2, color);
-    tft.fillCircle(x1, y1, width / 2, color);
+    const int ox = lroundf(-dy / length * radius);
+    const int oy = lroundf(dx / length * radius);
+    surface.fillTriangle(x0 + ox, y0 + oy, x0 - ox, y0 - oy,
+                         x1 + ox, y1 + oy, color);
+    surface.fillTriangle(x0 - ox, y0 - oy, x1 - ox, y1 - oy,
+                         x1 + ox, y1 + oy, color);
+    surface.fillCircle(x0, y0, width / 2, color);
+    surface.fillCircle(x1, y1, width / 2, color);
   }
 }
 
-void drawMap(const Theme &t) {
-  tft.fillScreen(t.bg);
+void drawRoadLayer(Adafruit_GFX &surface, int16_t offsetX = 0, int16_t offsetY = 0) {
+  for (uint8_t i = 0; i < receivedRoadCount; i++) {
+    const RoadLine &road = receivedRoads[i];
+    const bool major = road.roadClass == 2;
+    thickPath(surface, road.points, road.count, major ? BOLD_W : THIN_W,
+              major ? lightTheme.boldRoad : lightTheme.thinRoad, offsetX, offsetY);
+  }
+  if (receivedRouteCount >= 2) {
+    thickPath(surface, receivedRoute, receivedRouteCount, ROUTE_W,
+              lightTheme.route, offsetX, offsetY);
+  }
+}
 
+void drawDestination(Adafruit_GFX &surface, int16_t offsetX = 0, int16_t offsetY = 0) {
   const MapPoint *destination = nullptr;
-  if (!receivingMap) {
-    thickPath(thin1, COUNT(thin1), THIN_W, t.thinRoad);
-    thickPath(thin2, COUNT(thin2), THIN_W, t.thinRoad);
-    thickPath(thin3, COUNT(thin3), THIN_W, t.thinRoad);
-    thickPath(thin4, COUNT(thin4), THIN_W, t.thinRoad);
-    thickPath(thin5, COUNT(thin5), THIN_W, t.thinRoad);
-    thickPath(thin6, COUNT(thin6), THIN_W, t.thinRoad);
-    thickPath(thin7, COUNT(thin7), THIN_W, t.thinRoad);
-    thickPath(bold1, COUNT(bold1), BOLD_W, t.boldRoad);
-    thickPath(bold2, COUNT(bold2), BOLD_W, t.boldRoad);
-    thickPath(bold3, COUNT(bold3), BOLD_W, t.boldRoad);
-    thickPath(route, COUNT(route), ROUTE_W, t.route);
-    destination = &route[COUNT(route) - 1];
-  } else {
-    for (uint8_t i = 0; i < receivedRoadCount; i++) {
-      const RoadLine &road = receivedRoads[i];
-      const int width = road.roadClass == 2 ? BOLD_W : THIN_W;
-      const uint16_t color = road.roadClass == 2 ? t.boldRoad : t.thinRoad;
-      thickPath(road.points, road.count, width, color);
-    }
-    if (receivedRouteCount >= 2) {
-      thickPath(receivedRoute, receivedRouteCount, ROUTE_W, t.route);
-    }
-    if (receivedRouteCount > 0) destination = &receivedRoute[receivedRouteCount - 1];
+  if (receivedRouteCount > 0) {
+    destination = &receivedRoute[receivedRouteCount - 1];
   }
+  if (destination == nullptr) return;
 
-  // Current position is fixed near the bottom; the map rotates underneath it.
-  const int16_t carX = viewport.centerX;
-  const int16_t carY = viewport.carY;
-  tft.fillCircle(carX, carY, 13, ST77XX_WHITE);
-  tft.fillCircle(carX, carY, 10, t.route);
-  tft.fillTriangle(carX, carY - 8, carX - 6, carY + 5,
-                   carX + 6, carY + 5, ST77XX_WHITE);
+  int16_t x, y;
+  viewport.project(*destination, x, y);
+  x -= offsetX; y -= offsetY;
+  if (x < -12 || x >= surface.width() + 12 || y < 18 || y >= surface.height() + 12) return;
+  const uint16_t red = tft.color565(230, 50, 50);
+  surface.fillTriangle(x - 9, y - 4, x + 9, y - 4, x, y + 11, red);
+  surface.fillCircle(x, y - 8, 10, red);
+  surface.fillCircle(x, y - 8, 4, ST77XX_WHITE);
+}
 
-  if (destination != nullptr) {
-    int16_t destinationX, destinationY;
-    viewport.project(*destination, destinationX, destinationY);
-    if (destinationX >= 0 && destinationX < 240 &&
-        destinationY >= 18 && destinationY < 280) {
-      uint16_t red = tft.color565(230, 50, 50);
-      tft.fillTriangle(destinationX - 9, destinationY - 4,
-                       destinationX + 9, destinationY - 4,
-                       destinationX, destinationY + 11, red);
-      tft.fillCircle(destinationX, destinationY - 8, 10, red);
-      tft.fillCircle(destinationX, destinationY - 8, 4, ST77XX_WHITE);
-    }
-  }
+void drawCar(Adafruit_GFX &surface, int16_t x, int16_t y, float headingDegrees) {
+  (void)headingDegrees;
+  surface.fillCircle(x, y, 13, ST77XX_WHITE);
+  surface.fillCircle(x, y, 10, lightTheme.route);
+  surface.fillTriangle(x, y - 13, x - 7, y + 7, x + 7, y + 7, ST77XX_WHITE);
+}
 
+void drawWaitStatus(const char *message) {
+  tft.fillScreen(lightTheme.bg);
   tft.setTextSize(2);
-  tft.setTextColor(t.text, t.bg);
-  tft.setCursor(14, 14);
-  tft.print(t.name);
-  tft.setCursor(142, 14);
-  tft.print("HDG ");
-  int heading = ((int)lround(viewport.headingDegrees) % 360 + 360) % 360;
-  if (heading < 100) tft.print('0');
-  if (heading < 10) tft.print('0');
-  tft.print(heading);
+  tft.setTextColor(lightTheme.text, lightTheme.bg);
+  tft.setCursor(42, 130);
+  tft.print(message);
+}
+
+void drawMap(const Theme &theme) {
+  if (!receivingMap || !receivedMapComplete || receivedRouteCount < 2) {
+    drawWaitStatus(tcpWasConnected ? "WAIT ROUTE" : "WAIT PHONE");
+    return;
+  }
+
+  Adafruit_GFX &surface = tft;
+  Serial.println("MAP draw: clearing TFT");
+  surface.fillScreen(theme.bg);
+  Serial.println("MAP draw: road and route geometry");
+  drawRoadLayer(surface);
+  Serial.println("MAP draw: destination and vehicle");
+  drawDestination(surface);
+  drawCar(surface, viewport.centerX, viewport.carY, carHeadingDegrees);
+
+  surface.setTextSize(2);
+  surface.setTextColor(theme.text, theme.bg);
+  surface.setCursor(14, 14);
+  surface.print("LIGHT");
+  surface.setCursor(142, 14);
+  surface.print("HDG ");
+  int heading = ((int)lroundf(carHeadingDegrees) % 360 + 360) % 360;
+  if (heading < 100) surface.print('0');
+  if (heading < 10) surface.print('0');
+  surface.print(heading);
+  Serial.println("MAP draw: complete");
+}
+
+void renderCarPosition() {
+  viewport.originX = carMapX;
+  viewport.originY = carMapY;
+  viewport.headingDegrees = carHeadingDegrees;
+  drawMap(lightTheme);
 }
 
 // USB serial protocol (one newline-terminated message per line):
@@ -175,6 +217,7 @@ void drawMap(const Theme &t) {
 // N,x,y,...         append route points
 // P,x,y,heading     set car position in local metres and heading in degrees
 // E                 finish the snapshot and draw it
+// W,RESET           erase saved Wi-Fi credentials and restart setup AP
 
 bool parseFloatToken(char *token, float &value) {
   if (token == nullptr || *token == '\0') return false;
@@ -184,7 +227,8 @@ bool parseFloatToken(char *token, float &value) {
 }
 
 bool parseGeometry(char *line, MapPoint *points, uint8_t maxPoints,
-                   uint8_t &pointCount, bool hasClass, uint8_t &roadClass) {
+                   uint8_t &pointCount, bool hasClass, uint8_t &roadClass,
+                   uint8_t minPoints = 2) {
   pointCount = 0;
   char *save = nullptr;
   char *token = strtok_r(line, ",", &save);  // command
@@ -207,111 +251,254 @@ bool parseGeometry(char *line, MapPoint *points, uint8_t maxPoints,
     if (!parseFloatToken(xToken, x) || !parseFloatToken(yToken, y)) return false;
     points[pointCount++] = {x, y};
   }
-  return pointCount >= 2;
+  return pointCount >= minPoints;
 }
 
-void processSerialLine() {
-  if (serialOverflow) {
-    Serial.println("ERR: line too long");
-    serialLength = 0;
-    serialOverflow = false;
-    return;
+void sendReply(const char *message) {
+  if (replyOverTcp && phoneClient.connected()) {
+    phoneClient.println(message);
+  } else {
+    Serial.println(message);
   }
+}
 
-  serialBuffer[serialLength] = '\0';
-  if (strcmp(serialBuffer, "M") == 0) {
+void processLine(char *line, bool overTcp) {
+  replyOverTcp = overTcp;
+  if (strcmp(line, "W,RESET") == 0) {
+    sendReply("OK RESET; clearing Wi-Fi and restarting");
+    preferences.clear();
+    WiFi.disconnect(true, true);
+    delay(300);
+    ESP.restart();
+  } else if (strcmp(line, "M") == 0) {
     receivedRoadCount = 0;
     receivedRouteCount = 0;
     receivingMap = true;
     receivedMapComplete = false;
     viewport.originX = 0;
     viewport.originY = 0;
-    Serial.println("OK M");
-    return;
-  }
-
-  if (strncmp(serialBuffer, "R,", 2) == 0 && receivingMap && !receivedMapComplete) {
+    Serial.println("RX TCP/USB: M (new map)");
+    sendReply("OK M");
+  } else if (strncmp(line, "R,", 2) == 0 && receivingMap && !receivedMapComplete) {
     if (receivedRoadCount >= MAX_ROADS) {
-      Serial.println("ERR: too many roads");
-      return;
+      sendReply("ERR: too many roads");
+    } else {
+      uint8_t count = 0;
+      uint8_t roadClass = 0;
+      if (!parseGeometry(line, receivedRoads[receivedRoadCount].points,
+                         MAX_ROAD_POINTS, count, true, roadClass)) {
+        sendReply("ERR: invalid R geometry");
+      } else {
+        receivedRoads[receivedRoadCount].roadClass = roadClass;
+        receivedRoads[receivedRoadCount].count = count;
+        receivedRoadCount++;
+        if (!overTcp) Serial.println("RX USB: R");
+        sendReply("OK R");
+      }
     }
-    uint8_t count = 0;
-    uint8_t roadClass = 0;
-    if (!parseGeometry(serialBuffer, receivedRoads[receivedRoadCount].points,
-                       MAX_ROAD_POINTS, count, true, roadClass)) {
-      Serial.println("ERR: invalid R geometry");
-      return;
-    }
-    receivedRoads[receivedRoadCount].roadClass = roadClass;
-    receivedRoads[receivedRoadCount].count = count;
-    receivedRoadCount++;
-    Serial.println("OK R");
-    return;
-  }
-
-  if (strncmp(serialBuffer, "N,", 2) == 0 && receivingMap && !receivedMapComplete) {
+  } else if (strncmp(line, "N,", 2) == 0 && receivingMap && !receivedMapComplete) {
     uint8_t count = 0;
     uint8_t ignoredClass = 0;
-    if (!parseGeometry(serialBuffer, receivedRoute + receivedRouteCount,
-                       MAX_ROUTE_POINTS - receivedRouteCount, count, false, ignoredClass)) {
-      Serial.println("ERR: invalid N geometry or route full");
-      return;
+    if (!parseGeometry(line, receivedRoute + receivedRouteCount,
+                         MAX_ROUTE_POINTS - receivedRouteCount, count, false,
+                         ignoredClass, receivedRouteCount == 0 ? 2 : 1)) {
+      Serial.printf("Route chunk rejected; existing points=%u\n", receivedRouteCount);
+      sendReply("ERR: invalid N geometry or route full");
+    } else {
+      receivedRouteCount += count;
+      if (!overTcp) Serial.println("RX USB: N");
+      sendReply("OK N");
     }
-    receivedRouteCount += count;
-    Serial.println("OK N");
-    return;
-  }
-
-  if (strncmp(serialBuffer, "P,", 2) == 0) {
+  } else if (strncmp(line, "P,", 2) == 0) {
     float x, y, heading;
-    if (sscanf(serialBuffer, "P,%f,%f,%f", &x, &y, &heading) == 3 &&
+    if (sscanf(line, "P,%f,%f,%f", &x, &y, &heading) == 3 &&
         isfinite(x) && isfinite(y) && isfinite(heading) &&
         fabsf(x) <= 100000.0f && fabsf(y) <= 100000.0f) {
-      viewport.originX = x;
-      viewport.originY = y;
-      viewport.headingDegrees = fmodf(heading, 360.0f);
-      if (viewport.headingDegrees < 0) viewport.headingDegrees += 360.0f;
-      Serial.println("OK P");
-      if (!receivingMap || receivedMapComplete) drawMap(darkTheme);
+      carMapX = x;
+      carMapY = y;
+      carHeadingDegrees = fmodf(heading, 360.0f);
+      if (carHeadingDegrees < 0) carHeadingDegrees += 360.0f;
+      viewport.originX = carMapX;
+      viewport.originY = carMapY;
+      viewport.headingDegrees = carHeadingDegrees;
+      sendReply("OK P");
+      if (!receivingMap || receivedMapComplete) {
+        if (overTcp) {
+          positionDirty = true;
+        } else {
+          renderCarPosition();
+        }
+      }
     } else {
-      Serial.println("ERR: use P,x,y,heading");
+      sendReply("ERR: use P,x,y,heading");
+    }
+  } else if (strcmp(line, "E") == 0 && receivingMap && !receivedMapComplete) {
+    Serial.printf("MAP E accepted: routePoints=%u roads=%u\n",
+                  receivedRouteCount, receivedRoadCount);
+    receivedMapComplete = true;
+    drawMap(lightTheme);
+    Serial.printf("MAP ready: roads=%u routePoints=%u\n",
+                  receivedRoadCount, receivedRouteCount);
+    sendReply("OK E");
+  } else if (strcmp(line, "E") == 0) {
+    Serial.printf("MAP E ignored: receiving=%u complete=%u routePoints=%u\n",
+                  receivingMap, receivedMapComplete, receivedRouteCount);
+    sendReply("ERR: map E out of sequence");
+  } else {
+    sendReply("ERR: use M, R, N, P or E");
+  }
+  replyOverTcp = false;
+}
+
+void feedLineInput(LineInput &input, char value, bool overTcp) {
+  if (value == '\r') return;
+  if (value != '\n') {
+    if (!overTcp) Serial.write(value);
+    if (input.length < sizeof(input.buffer) - 1) {
+      input.buffer[input.length++] = value;
+    } else {
+      input.overflow = true;
     }
     return;
   }
 
-  if (strcmp(serialBuffer, "E") == 0 && receivingMap && !receivedMapComplete) {
-    receivedMapComplete = true;
-    drawMap(darkTheme);
-    Serial.println("OK E");
-    return;
+  if (!overTcp) Serial.println();
+  if (input.overflow) {
+    replyOverTcp = overTcp;
+    sendReply("ERR: line too long");
+    replyOverTcp = false;
+  } else {
+    input.buffer[input.length] = '\0';
+    if (overTcp && strcmp(input.buffer, "P") != 0 &&
+        strncmp(input.buffer, "P,", 2) != 0) {
+      Serial.print("RX TCP: ");
+      Serial.println(input.buffer);
+    }
+    processLine(input.buffer, overTcp);
   }
-
-  Serial.println("ERR: use M, R, N, P or E");
+  input.length = 0;
+  input.overflow = false;
 }
 
 void handleSerialInput() {
   while (Serial.available() > 0) {
-    const char value = (char)Serial.read();
-    if (value == '\r') continue;
-    if (value != '\n') {
-      Serial.write(value);
-      if (serialLength < sizeof(serialBuffer) - 1) {
-        serialBuffer[serialLength++] = value;
-      } else {
-        serialOverflow = true;
-      }
-      continue;
-    }
+    feedLineInput(serialInput, (char)Serial.read(), false);
+  }
+}
 
-    Serial.println();
-    processSerialLine();
-    serialLength = 0;
-    serialOverflow = false;
+void startProvisioningPortal(bool withStation) {
+  WiFi.mode(withStation ? WIFI_AP_STA : WIFI_AP);
+  WiFi.softAP("NavSetup");
+  portalActive = true;
+  setupServer.on("/", HTTP_GET, []() {
+    setupServer.send(200, "text/html",
+      "<html><body><h3>NavSetup</h3><form method='post' action='/wifi'>"
+      "<label>Hotspot SSID <input name='ssid'></label><br>"
+      "<label>Password <input name='password' type='password'></label><br>"
+      "<button type='submit'>Save and restart</button></form></body></html>");
+  });
+  setupServer.on("/wifi", HTTP_POST, []() {
+    const String ssid = setupServer.arg("ssid");
+    const String password = setupServer.arg("password");
+    if (ssid.isEmpty() || ssid.length() > 32 || password.length() > 63) {
+      setupServer.send(400, "text/plain", "Invalid SSID or password length");
+      return;
+    }
+    preferences.putString("ssid", ssid);
+    preferences.putString("password", password);
+    setupServer.send(200, "text/plain", "Saved. Restarting device.");
+    delay(300);
+    ESP.restart();
+  });
+  setupServer.on("/reset", HTTP_POST, []() {
+    preferences.clear();
+    setupServer.send(200, "text/plain", "Wi-Fi settings cleared. Restarting.");
+    delay(300);
+    ESP.restart();
+  });
+  setupServer.begin();
+  Serial.print("SETUP AP NavSetup at ");
+  Serial.println(WiFi.softAPIP());
+}
+
+void maintainWifiAndTcp() {
+  if (portalActive) setupServer.handleClient();
+  const uint32_t now = millis();
+
+  if (WiFi.status() != WL_CONNECTED) {
+    if (stationWasConnected) {
+      phoneClient.stop();
+      networkInput.length = 0;
+      networkInput.overflow = false;
+      stationWasConnected = false;
+      tcpWasConnected = false;
+      Serial.println("Wi-Fi disconnected");
+      drawWaitStatus("WAIT PHONE");
+    }
+    if (savedSsid.isEmpty()) return;
+    // Do not call WiFi.begin() while the ESP32's station attempt is active.
+    // Auto-reconnect handles retries; the setup AP is the recovery path.
+    if (!portalActive && now - wifiStartedAt >= 120000) {
+      startProvisioningPortal(true);
+    }
+    return;
+  }
+
+  if (!stationWasConnected) {
+    stationWasConnected = true;
+    Serial.print("Wi-Fi connected; device IP ");
+    Serial.print(WiFi.localIP());
+    Serial.print("; gateway ");
+    Serial.println(WiFi.gatewayIP());
+  }
+
+  if (portalActive) {
+    setupServer.stop();
+    WiFi.softAPdisconnect(true);
+    portalActive = false;
+    WiFi.mode(WIFI_STA);
+  }
+
+  if (phoneClient.connected()) {
+    if (!tcpWasConnected) {
+      tcpWasConnected = true;
+      Serial.println("TCP connected to phone");
+    }
+    while (phoneClient.available() > 0) {
+      feedLineInput(networkInput, (char)phoneClient.read(), true);
+    }
+    return;
+  }
+
+  if (tcpWasConnected) {
+    tcpWasConnected = false;
+    networkInput.length = 0;
+    networkInput.overflow = false;
+    Serial.println("TCP disconnected");
+      drawWaitStatus("WAIT PHONE");
+  }
+
+  if (now - lastTcpAttemptAt >= 3000) {
+    lastTcpAttemptAt = now;
+    const IPAddress serverAddress = WiFi.gatewayIP();
+    Serial.print("Connecting to phone server ");
+    Serial.println(serverAddress);
+    if (phoneClient.connect(serverAddress, 3333)) {
+      phoneClient.setNoDelay(true);
+      tcpWasConnected = true;
+      Serial.println("TCP connected");
+      drawWaitStatus("WAIT ROUTE");
+      Serial.println("TFT status drawn: WAIT ROUTE");
+      phoneClient.println("HELLO,1");
+    } else {
+      Serial.println("TCP connect failed; retrying");
+    }
   }
 }
 
 void setup() {
   Serial.begin(115200);
+  Serial.println("FW: heading-up-fixed-arrow-status-v3");
   pinMode(TFT_BLK, OUTPUT);
   digitalWrite(TFT_BLK, HIGH);
 
@@ -328,19 +515,32 @@ void setup() {
     "LIGHT"
   };
 
-  darkTheme = {
-    tft.color565(18, 22, 30),
-    tft.color565(70, 75, 85),
-    tft.color565(115, 120, 132),
-    tft.color565(30, 130, 255),
-    tft.color565(230, 230, 230),
-    "DARK"
-  };
-
-  drawMap(darkTheme);
-  Serial.println("READY: M, R, N, P, E map protocol");
+  drawWaitStatus("WAIT PHONE");
+  preferences.begin("navwifi", false);
+  savedSsid = preferences.getString("ssid", "");
+  savedPassword = preferences.getString("password", "");
+  if (savedSsid.isEmpty()) {
+    startProvisioningPortal(false);
+  } else {
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    // Phone hotspots can drop a sleeping station between navigation updates.
+    WiFi.setSleep(false);
+    WiFi.onEvent(onWiFiEvent);
+    WiFi.begin(savedSsid.c_str(), savedPassword.c_str());
+    wifiStartedAt = millis();
+    Serial.println("Wi-Fi connecting; setup AP starts after 2 minutes if needed");
+  }
+  Serial.println("READY: M/R/N/P/E map protocol; W,RESET clears Wi-Fi credentials");
 }
 
 void loop() {
   handleSerialInput();
+  maintainWifiAndTcp();
+  // If TCP accumulated several position messages while rendering, draw only
+  // the newest one. This prevents a stale-position backlog from building up.
+  if (positionDirty) {
+    positionDirty = false;
+    renderCarPosition();
+  }
 }
