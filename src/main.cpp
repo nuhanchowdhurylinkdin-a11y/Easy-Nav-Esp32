@@ -51,8 +51,24 @@ struct MapViewport {
 };
 
 MapViewport viewport = {1.25f, 120, 196, 0.0f, 0.0f, 0.0f};
-char serialBuffer[80];
+
+const uint8_t MAX_ROADS = 24;
+const uint8_t MAX_ROAD_POINTS = 24;
+const uint8_t MAX_ROUTE_POINTS = 64;
+struct RoadLine {
+  uint8_t roadClass;
+  uint8_t count;
+  MapPoint points[MAX_ROAD_POINTS];
+};
+RoadLine receivedRoads[MAX_ROADS];
+MapPoint receivedRoute[MAX_ROUTE_POINTS];
+uint8_t receivedRoadCount = 0;
+uint8_t receivedRouteCount = 0;
+bool receivingMap = false;
+bool receivedMapComplete = false;
+char serialBuffer[384];
 size_t serialLength = 0;
+bool serialOverflow = false;
 
 const MapPoint bold1[] = {{-150,-45}, {-60,-25}, {0,-15}, {150,10}};
 const MapPoint bold2[] = {{0,-145}, {0,-15}, {10,70}, {65,115}, {75,165}};
@@ -92,19 +108,32 @@ void thickPath(const MapPoint *points, int count, int width, uint16_t color) {
 void drawMap(const Theme &t) {
   tft.fillScreen(t.bg);
 
-  thickPath(thin1, COUNT(thin1), THIN_W, t.thinRoad);
-  thickPath(thin2, COUNT(thin2), THIN_W, t.thinRoad);
-  thickPath(thin3, COUNT(thin3), THIN_W, t.thinRoad);
-  thickPath(thin4, COUNT(thin4), THIN_W, t.thinRoad);
-  thickPath(thin5, COUNT(thin5), THIN_W, t.thinRoad);
-  thickPath(thin6, COUNT(thin6), THIN_W, t.thinRoad);
-  thickPath(thin7, COUNT(thin7), THIN_W, t.thinRoad);
-
-  thickPath(bold1, COUNT(bold1), BOLD_W, t.boldRoad);
-  thickPath(bold2, COUNT(bold2), BOLD_W, t.boldRoad);
-  thickPath(bold3, COUNT(bold3), BOLD_W, t.boldRoad);
-
-  thickPath(route, COUNT(route), ROUTE_W, t.route);
+  const MapPoint *destination = nullptr;
+  if (!receivingMap) {
+    thickPath(thin1, COUNT(thin1), THIN_W, t.thinRoad);
+    thickPath(thin2, COUNT(thin2), THIN_W, t.thinRoad);
+    thickPath(thin3, COUNT(thin3), THIN_W, t.thinRoad);
+    thickPath(thin4, COUNT(thin4), THIN_W, t.thinRoad);
+    thickPath(thin5, COUNT(thin5), THIN_W, t.thinRoad);
+    thickPath(thin6, COUNT(thin6), THIN_W, t.thinRoad);
+    thickPath(thin7, COUNT(thin7), THIN_W, t.thinRoad);
+    thickPath(bold1, COUNT(bold1), BOLD_W, t.boldRoad);
+    thickPath(bold2, COUNT(bold2), BOLD_W, t.boldRoad);
+    thickPath(bold3, COUNT(bold3), BOLD_W, t.boldRoad);
+    thickPath(route, COUNT(route), ROUTE_W, t.route);
+    destination = &route[COUNT(route) - 1];
+  } else {
+    for (uint8_t i = 0; i < receivedRoadCount; i++) {
+      const RoadLine &road = receivedRoads[i];
+      const int width = road.roadClass == 2 ? BOLD_W : THIN_W;
+      const uint16_t color = road.roadClass == 2 ? t.boldRoad : t.thinRoad;
+      thickPath(road.points, road.count, width, color);
+    }
+    if (receivedRouteCount >= 2) {
+      thickPath(receivedRoute, receivedRouteCount, ROUTE_W, t.route);
+    }
+    if (receivedRouteCount > 0) destination = &receivedRoute[receivedRouteCount - 1];
+  }
 
   // Current position is fixed near the bottom; the map rotates underneath it.
   const int16_t carX = viewport.centerX;
@@ -114,19 +143,20 @@ void drawMap(const Theme &t) {
   tft.fillTriangle(carX, carY - 8, carX - 6, carY + 5,
                    carX + 6, carY + 5, ST77XX_WHITE);
 
-  // Destination marker follows the projected route endpoint.
-  int16_t destinationX, destinationY;
-  viewport.project(route[COUNT(route) - 1], destinationX, destinationY);
-  if (destinationX >= 0 && destinationX < 240 && destinationY >= 18 && destinationY < 280) {
-    uint16_t red = tft.color565(230, 50, 50);
-    tft.fillTriangle(destinationX - 9, destinationY - 4,
-                     destinationX + 9, destinationY - 4,
-                     destinationX, destinationY + 11, red);
-    tft.fillCircle(destinationX, destinationY - 8, 10, red);
-    tft.fillCircle(destinationX, destinationY - 8, 4, ST77XX_WHITE);
+  if (destination != nullptr) {
+    int16_t destinationX, destinationY;
+    viewport.project(*destination, destinationX, destinationY);
+    if (destinationX >= 0 && destinationX < 240 &&
+        destinationY >= 18 && destinationY < 280) {
+      uint16_t red = tft.color565(230, 50, 50);
+      tft.fillTriangle(destinationX - 9, destinationY - 4,
+                       destinationX + 9, destinationY - 4,
+                       destinationX, destinationY + 11, red);
+      tft.fillCircle(destinationX, destinationY - 8, 10, red);
+      tft.fillCircle(destinationX, destinationY - 8, 4, ST77XX_WHITE);
+    }
   }
 
-  // Theme label
   tft.setTextSize(2);
   tft.setTextColor(t.text, t.bg);
   tft.setCursor(14, 14);
@@ -139,24 +169,100 @@ void drawMap(const Theme &t) {
   tft.print(heading);
 }
 
-// USB serial test protocol: P,<x metres>,<y metres>,<heading degrees>
+// USB serial protocol (one newline-terminated message per line):
+// M                 start a fresh map snapshot
+// R,class,x,y,...   add one road (class 2 major, class 1 minor)
+// N,x,y,...         append route points
+// P,x,y,heading     set car position in local metres and heading in degrees
+// E                 finish the snapshot and draw it
 
-void handleSerialInput() {
-  while (Serial.available() > 0) {
-    const char value = (char)Serial.read();
-    if (value == '\r') continue;
-    if (value != '\n') {
-      Serial.write(value);  // Echo input so the monitor visibly accepts typing.
-      if (serialLength < sizeof(serialBuffer) - 1) {
-        serialBuffer[serialLength++] = value;
-      } else {
-        serialLength = 0;  // Drop an overlong line.
-      }
-      continue;
+bool parseFloatToken(char *token, float &value) {
+  if (token == nullptr || *token == '\0') return false;
+  char *end = nullptr;
+  value = strtof(token, &end);
+  return end != token && *end == '\0' && isfinite(value) && fabsf(value) <= 100000.0f;
+}
+
+bool parseGeometry(char *line, MapPoint *points, uint8_t maxPoints,
+                   uint8_t &pointCount, bool hasClass, uint8_t &roadClass) {
+  pointCount = 0;
+  char *save = nullptr;
+  char *token = strtok_r(line, ",", &save);  // command
+  if (token == nullptr) return false;
+
+  if (hasClass) {
+    token = strtok_r(nullptr, ",", &save);
+    if (token == nullptr || (strcmp(token, "1") != 0 && strcmp(token, "2") != 0)) {
+      return false;
     }
+    roadClass = (uint8_t)(token[0] - '0');
+  }
 
-    Serial.println();
-    serialBuffer[serialLength] = '\0';
+  while (true) {
+    char *xToken = strtok_r(nullptr, ",", &save);
+    if (xToken == nullptr) break;
+    char *yToken = strtok_r(nullptr, ",", &save);
+    if (yToken == nullptr || pointCount >= maxPoints) return false;
+    float x, y;
+    if (!parseFloatToken(xToken, x) || !parseFloatToken(yToken, y)) return false;
+    points[pointCount++] = {x, y};
+  }
+  return pointCount >= 2;
+}
+
+void processSerialLine() {
+  if (serialOverflow) {
+    Serial.println("ERR: line too long");
+    serialLength = 0;
+    serialOverflow = false;
+    return;
+  }
+
+  serialBuffer[serialLength] = '\0';
+  if (strcmp(serialBuffer, "M") == 0) {
+    receivedRoadCount = 0;
+    receivedRouteCount = 0;
+    receivingMap = true;
+    receivedMapComplete = false;
+    viewport.originX = 0;
+    viewport.originY = 0;
+    Serial.println("OK M");
+    return;
+  }
+
+  if (strncmp(serialBuffer, "R,", 2) == 0 && receivingMap && !receivedMapComplete) {
+    if (receivedRoadCount >= MAX_ROADS) {
+      Serial.println("ERR: too many roads");
+      return;
+    }
+    uint8_t count = 0;
+    uint8_t roadClass = 0;
+    if (!parseGeometry(serialBuffer, receivedRoads[receivedRoadCount].points,
+                       MAX_ROAD_POINTS, count, true, roadClass)) {
+      Serial.println("ERR: invalid R geometry");
+      return;
+    }
+    receivedRoads[receivedRoadCount].roadClass = roadClass;
+    receivedRoads[receivedRoadCount].count = count;
+    receivedRoadCount++;
+    Serial.println("OK R");
+    return;
+  }
+
+  if (strncmp(serialBuffer, "N,", 2) == 0 && receivingMap && !receivedMapComplete) {
+    uint8_t count = 0;
+    uint8_t ignoredClass = 0;
+    if (!parseGeometry(serialBuffer, receivedRoute + receivedRouteCount,
+                       MAX_ROUTE_POINTS - receivedRouteCount, count, false, ignoredClass)) {
+      Serial.println("ERR: invalid N geometry or route full");
+      return;
+    }
+    receivedRouteCount += count;
+    Serial.println("OK N");
+    return;
+  }
+
+  if (strncmp(serialBuffer, "P,", 2) == 0) {
     float x, y, heading;
     if (sscanf(serialBuffer, "P,%f,%f,%f", &x, &y, &heading) == 3 &&
         isfinite(x) && isfinite(y) && isfinite(heading) &&
@@ -165,12 +271,42 @@ void handleSerialInput() {
       viewport.originY = y;
       viewport.headingDegrees = fmodf(heading, 360.0f);
       if (viewport.headingDegrees < 0) viewport.headingDegrees += 360.0f;
-      Serial.println("OK");
-      drawMap(darkTheme);
+      Serial.println("OK P");
+      if (!receivingMap || receivedMapComplete) drawMap(darkTheme);
     } else {
       Serial.println("ERR: use P,x,y,heading");
     }
+    return;
+  }
+
+  if (strcmp(serialBuffer, "E") == 0 && receivingMap && !receivedMapComplete) {
+    receivedMapComplete = true;
+    drawMap(darkTheme);
+    Serial.println("OK E");
+    return;
+  }
+
+  Serial.println("ERR: use M, R, N, P or E");
+}
+
+void handleSerialInput() {
+  while (Serial.available() > 0) {
+    const char value = (char)Serial.read();
+    if (value == '\r') continue;
+    if (value != '\n') {
+      Serial.write(value);
+      if (serialLength < sizeof(serialBuffer) - 1) {
+        serialBuffer[serialLength++] = value;
+      } else {
+        serialOverflow = true;
+      }
+      continue;
+    }
+
+    Serial.println();
+    processSerialLine();
     serialLength = 0;
+    serialOverflow = false;
   }
 }
 
@@ -202,7 +338,7 @@ void setup() {
   };
 
   drawMap(darkTheme);
-  Serial.println("READY: send P,x,y,heading");
+  Serial.println("READY: M, R, N, P, E map protocol");
 }
 
 void loop() {
