@@ -146,6 +146,7 @@ void handleSerialInput() {
     const char value = (char)Serial.read();
     if (value == '\r') continue;
     if (value != '\n') {
+      Serial.write(value);  // Echo input so the monitor visibly accepts typing.
       if (serialLength < sizeof(serialBuffer) - 1) {
         serialBuffer[serialLength++] = value;
       } else {
@@ -154,6 +155,7 @@ void handleSerialInput() {
       continue;
     }
 
+    Serial.println();
     serialBuffer[serialLength] = '\0';
     float x, y, heading;
     if (sscanf(serialBuffer, "P,%f,%f,%f", &x, &y, &heading) == 3 &&
@@ -163,7 +165,10 @@ void handleSerialInput() {
       viewport.originY = y;
       viewport.headingDegrees = fmodf(heading, 360.0f);
       if (viewport.headingDegrees < 0) viewport.headingDegrees += 360.0f;
+      Serial.println("OK");
       drawMap(darkTheme);
+    } else {
+      Serial.println("ERR: use P,x,y,heading");
     }
     serialLength = 0;
   }
@@ -197,6 +202,7 @@ void setup() {
   };
 
   drawMap(darkTheme);
+  Serial.println("READY: send P,x,y,heading");
 }
 
 void loop() {
