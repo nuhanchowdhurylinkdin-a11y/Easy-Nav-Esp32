@@ -21,42 +21,60 @@ const int THIN_W  = 3;
 const int BOLD_W  = 9;
 const int ROUTE_W = 11;
 
-// ---------- Map data: x,y pairs. Screen = 240 x 280 ----------
-// Bold roads
-const int16_t bold1[] = {0,205, 70,195, 120,190, 240,170};
-const int16_t bold2[] = {120,280, 120,190, 125,120, 170,80, 180,0};
-const int16_t bold3[] = {0,70, 60,85, 125,120, 240,125};
+// ---------- Local map coordinates in metres (x east, y north) ----------
+// The car stays at the screen center. This fake map is the first renderer
+// input; later the same data shape will be filled from the phone protocol.
+struct MapPoint {
+  float x;
+  float y;
+};
 
-// Thin roads
-const int16_t thin1[] = {40,0, 60,85, 70,195, 55,280};
-const int16_t thin2[] = {0,140, 65,140, 123,150};
-const int16_t thin3[] = {170,80, 240,65};
-const int16_t thin4[] = {185,125, 190,178, 200,280};
-const int16_t thin5[] = {0,250, 57,245, 120,240, 198,245, 240,235};
-const int16_t thin6[] = {60,40, 110,45, 177,35};
-const int16_t thin7[] = {110,45, 105,108};
+struct MapViewport {
+  float metersPerPixel;
+  int16_t centerX;
+  int16_t centerY;
 
-// Destination route (blue)
-const int16_t route[] = {120,258, 120,190, 125,120, 170,80, 176,40};
+  bool project(const MapPoint &point, int16_t &screenX, int16_t &screenY) const {
+    screenX = centerX + lround(point.x / metersPerPixel);
+    screenY = centerY - lround(point.y / metersPerPixel);
+    return screenX >= -20 && screenX <= 260 && screenY >= -20 && screenY <= 300;
+  }
+};
 
-#define COUNT(a) (sizeof(a) / sizeof(a[0]) / 2)
+const MapViewport viewport = {1.25f, 120, 165};
 
-// Thick polyline with round joints
-void thickPath(const int16_t *p, int n, int w, uint16_t color) {
-  float r = w / 2.0;
-  for (int i = 0; i < n - 1; i++) {
-    int x0 = p[i * 2],     y0 = p[i * 2 + 1];
-    int x1 = p[i * 2 + 2], y1 = p[i * 2 + 3];
+const MapPoint bold1[] = {{-150,-45}, {-60,-25}, {0,-15}, {150,10}};
+const MapPoint bold2[] = {{0,-145}, {0,-15}, {10,70}, {65,115}, {75,165}};
+const MapPoint bold3[] = {{-150,95}, {-75,75}, {10,70}, {150,65}};
+const MapPoint thin1[] = {{-100,165}, {-75,75}, {-60,-25}, {-85,-145}};
+const MapPoint thin2[] = {{-150,25}, {-70,25}, {5,10}};
+const MapPoint thin3[] = {{65,115}, {95,165}};
+const MapPoint thin4[] = {{80,65}, {85,-10}, {100,-145}};
+const MapPoint thin5[] = {{-150,-115}, {-80,-110}, {0,-105}, {95,-110}, {150,-100}};
+const MapPoint thin6[] = {{-75,135}, {-15,130}, {70,140}};
+const MapPoint thin7[] = {{-15,130}, {-20,85}};
+const MapPoint route[] = {{0,0}, {0,-15}, {10,70}, {65,115}, {72,145}};
+
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+// Thick polyline with round joints, projected from local metres to pixels.
+void thickPath(const MapPoint *points, int count, int width, uint16_t color) {
+  const float radius = width / 2.0f;
+  for (int i = 0; i < count - 1; i++) {
+    int16_t x0, y0, x1, y1;
+    if (!viewport.project(points[i], x0, y0) ||
+        !viewport.project(points[i + 1], x1, y1)) continue;
+
     float dx = x1 - x0, dy = y1 - y0;
-    float len = sqrt(dx * dx + dy * dy);
-    if (len == 0) continue;
-    int ox = lround(-dy / len * r);
-    int oy = lround(dx / len * r);
+    float length = sqrt(dx * dx + dy * dy);
+    if (length == 0) continue;
+    int ox = lround(-dy / length * radius);
+    int oy = lround(dx / length * radius);
 
     tft.fillTriangle(x0 + ox, y0 + oy, x0 - ox, y0 - oy, x1 + ox, y1 + oy, color);
     tft.fillTriangle(x0 - ox, y0 - oy, x1 - ox, y1 - oy, x1 + ox, y1 + oy, color);
-    tft.fillCircle(x0, y0, w / 2, color);
-    tft.fillCircle(x1, y1, w / 2, color);
+    tft.fillCircle(x0, y0, width / 2, color);
+    tft.fillCircle(x1, y1, width / 2, color);
   }
 }
 
@@ -77,16 +95,24 @@ void drawMap(const Theme &t) {
 
   thickPath(route, COUNT(route), ROUTE_W, t.route);
 
-  // Current position
-  tft.fillCircle(120, 258, 13, ST77XX_WHITE);
-  tft.fillCircle(120, 258, 10, t.route);
-  tft.fillTriangle(120, 251, 114, 263, 126, 263, ST77XX_WHITE);
+  // Current position is the local map origin and stays centered.
+  const int16_t carX = viewport.centerX;
+  const int16_t carY = viewport.centerY;
+  tft.fillCircle(carX, carY, 13, ST77XX_WHITE);
+  tft.fillCircle(carX, carY, 10, t.route);
+  tft.fillTriangle(carX, carY - 8, carX - 6, carY + 5,
+                   carX + 6, carY + 5, ST77XX_WHITE);
 
-  // Destination pin
-  uint16_t red = tft.color565(230, 50, 50);
-  tft.fillTriangle(167, 27, 185, 27, 176, 42, red);
-  tft.fillCircle(176, 23, 10, red);
-  tft.fillCircle(176, 23, 4, ST77XX_WHITE);
+  // Destination marker follows the projected route endpoint.
+  int16_t destinationX, destinationY;
+  if (viewport.project(route[COUNT(route) - 1], destinationX, destinationY)) {
+    uint16_t red = tft.color565(230, 50, 50);
+    tft.fillTriangle(destinationX - 9, destinationY - 4,
+                     destinationX + 9, destinationY - 4,
+                     destinationX, destinationY + 11, red);
+    tft.fillCircle(destinationX, destinationY - 8, 10, red);
+    tft.fillCircle(destinationX, destinationY - 8, 4, ST77XX_WHITE);
+  }
 
   // Theme label
   tft.setTextSize(2);
