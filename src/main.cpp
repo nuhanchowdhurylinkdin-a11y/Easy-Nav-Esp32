@@ -2,6 +2,7 @@
 #include <Adafruit_ST7789.h>
 #include <SPI.h>
 #include <math.h>
+#include <stdio.h>
 
 #define TFT_CS   5
 #define TFT_DC   16
@@ -33,20 +34,25 @@ struct MapViewport {
   float metersPerPixel;
   int16_t centerX;
   int16_t carY;
+  float originX;
+  float originY;
   float headingDegrees;
 
   void project(const MapPoint &point, int16_t &screenX, int16_t &screenY) const {
+    const float east = point.x - originX;
+    const float north = point.y - originY;
     const float radians = headingDegrees * PI / 180.0f;
     // Rotate the world by the inverse of the car heading so heading points up.
-    const float eastOnScreen = point.x * cosf(radians) - point.y * sinf(radians);
-    const float northOnScreen = point.x * sinf(radians) + point.y * cosf(radians);
+    const float eastOnScreen = east * cosf(radians) - north * sinf(radians);
+    const float northOnScreen = east * sinf(radians) + north * cosf(radians);
     screenX = centerX + lround(eastOnScreen / metersPerPixel);
     screenY = carY - lround(northOnScreen / metersPerPixel);
   }
 };
 
-float mapHeadingDegrees = 0.0f;
-MapViewport viewport = {1.25f, 120, 196, 0.0f};
+MapViewport viewport = {1.25f, 120, 196, 0.0f, 0.0f, 0.0f};
+char serialBuffer[80];
+size_t serialLength = 0;
 
 const MapPoint bold1[] = {{-150,-45}, {-60,-25}, {0,-15}, {150,10}};
 const MapPoint bold2[] = {{0,-145}, {0,-15}, {10,70}, {65,115}, {75,165}};
@@ -127,13 +133,44 @@ void drawMap(const Theme &t) {
   tft.print(t.name);
   tft.setCursor(142, 14);
   tft.print("HDG ");
-  int heading = ((int)lround(mapHeadingDegrees) % 360 + 360) % 360;
+  int heading = ((int)lround(viewport.headingDegrees) % 360 + 360) % 360;
   if (heading < 100) tft.print('0');
   if (heading < 10) tft.print('0');
   tft.print(heading);
 }
 
+// USB serial test protocol: P,<x metres>,<y metres>,<heading degrees>
+
+void handleSerialInput() {
+  while (Serial.available() > 0) {
+    const char value = (char)Serial.read();
+    if (value == '\r') continue;
+    if (value != '\n') {
+      if (serialLength < sizeof(serialBuffer) - 1) {
+        serialBuffer[serialLength++] = value;
+      } else {
+        serialLength = 0;  // Drop an overlong line.
+      }
+      continue;
+    }
+
+    serialBuffer[serialLength] = '\0';
+    float x, y, heading;
+    if (sscanf(serialBuffer, "P,%f,%f,%f", &x, &y, &heading) == 3 &&
+        isfinite(x) && isfinite(y) && isfinite(heading) &&
+        fabsf(x) <= 100000.0f && fabsf(y) <= 100000.0f) {
+      viewport.originX = x;
+      viewport.originY = y;
+      viewport.headingDegrees = fmodf(heading, 360.0f);
+      if (viewport.headingDegrees < 0) viewport.headingDegrees += 360.0f;
+      drawMap(darkTheme);
+    }
+    serialLength = 0;
+  }
+}
+
 void setup() {
+  Serial.begin(115200);
   pinMode(TFT_BLK, OUTPUT);
   digitalWrite(TFT_BLK, HIGH);
 
@@ -158,14 +195,10 @@ void setup() {
     tft.color565(230, 230, 230),
     "DARK"
   };
+
+  drawMap(darkTheme);
 }
 
 void loop() {
-  const float demoHeadings[] = {0, 45, 90, 135, 180, 225, 270, 315};
-  for (int i = 0; i < 8; i++) {
-    mapHeadingDegrees = demoHeadings[i];
-    viewport.headingDegrees = mapHeadingDegrees;
-    drawMap((i % 2) == 0 ? darkTheme : lightTheme);
-    delay(2500);
-  }
+  handleSerialInput();
 }
