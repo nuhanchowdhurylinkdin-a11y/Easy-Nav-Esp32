@@ -2,6 +2,7 @@
 #include <Adafruit_ST7789.h>
 #include <SPI.h>
 #include <math.h>
+#include <stdio.h>
 
 #define TFT_CS   5
 #define TFT_DC   16
@@ -32,16 +33,26 @@ struct MapPoint {
 struct MapViewport {
   float metersPerPixel;
   int16_t centerX;
-  int16_t centerY;
+  int16_t carY;
+  float originX;
+  float originY;
+  float headingDegrees;
 
-  bool project(const MapPoint &point, int16_t &screenX, int16_t &screenY) const {
-    screenX = centerX + lround(point.x / metersPerPixel);
-    screenY = centerY - lround(point.y / metersPerPixel);
-    return screenX >= -20 && screenX <= 260 && screenY >= -20 && screenY <= 300;
+  void project(const MapPoint &point, int16_t &screenX, int16_t &screenY) const {
+    const float east = point.x - originX;
+    const float north = point.y - originY;
+    const float radians = headingDegrees * PI / 180.0f;
+    // Rotate the world by the inverse of the car heading so heading points up.
+    const float eastOnScreen = east * cosf(radians) - north * sinf(radians);
+    const float northOnScreen = east * sinf(radians) + north * cosf(radians);
+    screenX = centerX + lround(eastOnScreen / metersPerPixel);
+    screenY = carY - lround(northOnScreen / metersPerPixel);
   }
 };
 
-const MapViewport viewport = {1.25f, 120, 165};
+MapViewport viewport = {1.25f, 120, 196, 0.0f, 0.0f, 0.0f};
+char serialBuffer[80];
+size_t serialLength = 0;
 
 const MapPoint bold1[] = {{-150,-45}, {-60,-25}, {0,-15}, {150,10}};
 const MapPoint bold2[] = {{0,-145}, {0,-15}, {10,70}, {65,115}, {75,165}};
@@ -53,7 +64,7 @@ const MapPoint thin4[] = {{80,65}, {85,-10}, {100,-145}};
 const MapPoint thin5[] = {{-150,-115}, {-80,-110}, {0,-105}, {95,-110}, {150,-100}};
 const MapPoint thin6[] = {{-75,135}, {-15,130}, {70,140}};
 const MapPoint thin7[] = {{-15,130}, {-20,85}};
-const MapPoint route[] = {{0,0}, {0,-15}, {10,70}, {65,115}, {72,145}};
+const MapPoint route[] = {{0,0}, {0,70}, {65,115}, {72,145}};
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -62,8 +73,8 @@ void thickPath(const MapPoint *points, int count, int width, uint16_t color) {
   const float radius = width / 2.0f;
   for (int i = 0; i < count - 1; i++) {
     int16_t x0, y0, x1, y1;
-    if (!viewport.project(points[i], x0, y0) ||
-        !viewport.project(points[i + 1], x1, y1)) continue;
+    viewport.project(points[i], x0, y0);
+    viewport.project(points[i + 1], x1, y1);
 
     float dx = x1 - x0, dy = y1 - y0;
     float length = sqrt(dx * dx + dy * dy);
@@ -95,9 +106,9 @@ void drawMap(const Theme &t) {
 
   thickPath(route, COUNT(route), ROUTE_W, t.route);
 
-  // Current position is the local map origin and stays centered.
+  // Current position is fixed near the bottom; the map rotates underneath it.
   const int16_t carX = viewport.centerX;
-  const int16_t carY = viewport.centerY;
+  const int16_t carY = viewport.carY;
   tft.fillCircle(carX, carY, 13, ST77XX_WHITE);
   tft.fillCircle(carX, carY, 10, t.route);
   tft.fillTriangle(carX, carY - 8, carX - 6, carY + 5,
@@ -105,7 +116,8 @@ void drawMap(const Theme &t) {
 
   // Destination marker follows the projected route endpoint.
   int16_t destinationX, destinationY;
-  if (viewport.project(route[COUNT(route) - 1], destinationX, destinationY)) {
+  viewport.project(route[COUNT(route) - 1], destinationX, destinationY);
+  if (destinationX >= 0 && destinationX < 240 && destinationY >= 18 && destinationY < 280) {
     uint16_t red = tft.color565(230, 50, 50);
     tft.fillTriangle(destinationX - 9, destinationY - 4,
                      destinationX + 9, destinationY - 4,
@@ -117,11 +129,53 @@ void drawMap(const Theme &t) {
   // Theme label
   tft.setTextSize(2);
   tft.setTextColor(t.text, t.bg);
-  tft.setCursor(20, 14);
+  tft.setCursor(14, 14);
   tft.print(t.name);
+  tft.setCursor(142, 14);
+  tft.print("HDG ");
+  int heading = ((int)lround(viewport.headingDegrees) % 360 + 360) % 360;
+  if (heading < 100) tft.print('0');
+  if (heading < 10) tft.print('0');
+  tft.print(heading);
+}
+
+// USB serial test protocol: P,<x metres>,<y metres>,<heading degrees>
+
+void handleSerialInput() {
+  while (Serial.available() > 0) {
+    const char value = (char)Serial.read();
+    if (value == '\r') continue;
+    if (value != '\n') {
+      Serial.write(value);  // Echo input so the monitor visibly accepts typing.
+      if (serialLength < sizeof(serialBuffer) - 1) {
+        serialBuffer[serialLength++] = value;
+      } else {
+        serialLength = 0;  // Drop an overlong line.
+      }
+      continue;
+    }
+
+    Serial.println();
+    serialBuffer[serialLength] = '\0';
+    float x, y, heading;
+    if (sscanf(serialBuffer, "P,%f,%f,%f", &x, &y, &heading) == 3 &&
+        isfinite(x) && isfinite(y) && isfinite(heading) &&
+        fabsf(x) <= 100000.0f && fabsf(y) <= 100000.0f) {
+      viewport.originX = x;
+      viewport.originY = y;
+      viewport.headingDegrees = fmodf(heading, 360.0f);
+      if (viewport.headingDegrees < 0) viewport.headingDegrees += 360.0f;
+      Serial.println("OK");
+      drawMap(darkTheme);
+    } else {
+      Serial.println("ERR: use P,x,y,heading");
+    }
+    serialLength = 0;
+  }
 }
 
 void setup() {
+  Serial.begin(115200);
   pinMode(TFT_BLK, OUTPUT);
   digitalWrite(TFT_BLK, HIGH);
 
@@ -146,11 +200,11 @@ void setup() {
     tft.color565(230, 230, 230),
     "DARK"
   };
+
+  drawMap(darkTheme);
+  Serial.println("READY: send P,x,y,heading");
 }
 
 void loop() {
-  drawMap(lightTheme);
-  delay(5000);
-  drawMap(darkTheme);
-  delay(5000);
+  handleSerialInput();
 }
