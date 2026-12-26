@@ -32,16 +32,21 @@ struct MapPoint {
 struct MapViewport {
   float metersPerPixel;
   int16_t centerX;
-  int16_t centerY;
+  int16_t carY;
+  float headingDegrees;
 
-  bool project(const MapPoint &point, int16_t &screenX, int16_t &screenY) const {
-    screenX = centerX + lround(point.x / metersPerPixel);
-    screenY = centerY - lround(point.y / metersPerPixel);
-    return screenX >= -20 && screenX <= 260 && screenY >= -20 && screenY <= 300;
+  void project(const MapPoint &point, int16_t &screenX, int16_t &screenY) const {
+    const float radians = headingDegrees * PI / 180.0f;
+    // Rotate the world by the inverse of the car heading so heading points up.
+    const float eastOnScreen = point.x * cosf(radians) - point.y * sinf(radians);
+    const float northOnScreen = point.x * sinf(radians) + point.y * cosf(radians);
+    screenX = centerX + lround(eastOnScreen / metersPerPixel);
+    screenY = carY - lround(northOnScreen / metersPerPixel);
   }
 };
 
-const MapViewport viewport = {1.25f, 120, 165};
+float mapHeadingDegrees = 0.0f;
+MapViewport viewport = {1.25f, 120, 196, 0.0f};
 
 const MapPoint bold1[] = {{-150,-45}, {-60,-25}, {0,-15}, {150,10}};
 const MapPoint bold2[] = {{0,-145}, {0,-15}, {10,70}, {65,115}, {75,165}};
@@ -53,7 +58,7 @@ const MapPoint thin4[] = {{80,65}, {85,-10}, {100,-145}};
 const MapPoint thin5[] = {{-150,-115}, {-80,-110}, {0,-105}, {95,-110}, {150,-100}};
 const MapPoint thin6[] = {{-75,135}, {-15,130}, {70,140}};
 const MapPoint thin7[] = {{-15,130}, {-20,85}};
-const MapPoint route[] = {{0,0}, {0,-15}, {10,70}, {65,115}, {72,145}};
+const MapPoint route[] = {{0,0}, {0,70}, {65,115}, {72,145}};
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -62,8 +67,8 @@ void thickPath(const MapPoint *points, int count, int width, uint16_t color) {
   const float radius = width / 2.0f;
   for (int i = 0; i < count - 1; i++) {
     int16_t x0, y0, x1, y1;
-    if (!viewport.project(points[i], x0, y0) ||
-        !viewport.project(points[i + 1], x1, y1)) continue;
+    viewport.project(points[i], x0, y0);
+    viewport.project(points[i + 1], x1, y1);
 
     float dx = x1 - x0, dy = y1 - y0;
     float length = sqrt(dx * dx + dy * dy);
@@ -95,9 +100,9 @@ void drawMap(const Theme &t) {
 
   thickPath(route, COUNT(route), ROUTE_W, t.route);
 
-  // Current position is the local map origin and stays centered.
+  // Current position is fixed near the bottom; the map rotates underneath it.
   const int16_t carX = viewport.centerX;
-  const int16_t carY = viewport.centerY;
+  const int16_t carY = viewport.carY;
   tft.fillCircle(carX, carY, 13, ST77XX_WHITE);
   tft.fillCircle(carX, carY, 10, t.route);
   tft.fillTriangle(carX, carY - 8, carX - 6, carY + 5,
@@ -105,7 +110,8 @@ void drawMap(const Theme &t) {
 
   // Destination marker follows the projected route endpoint.
   int16_t destinationX, destinationY;
-  if (viewport.project(route[COUNT(route) - 1], destinationX, destinationY)) {
+  viewport.project(route[COUNT(route) - 1], destinationX, destinationY);
+  if (destinationX >= 0 && destinationX < 240 && destinationY >= 18 && destinationY < 280) {
     uint16_t red = tft.color565(230, 50, 50);
     tft.fillTriangle(destinationX - 9, destinationY - 4,
                      destinationX + 9, destinationY - 4,
@@ -117,8 +123,14 @@ void drawMap(const Theme &t) {
   // Theme label
   tft.setTextSize(2);
   tft.setTextColor(t.text, t.bg);
-  tft.setCursor(20, 14);
+  tft.setCursor(14, 14);
   tft.print(t.name);
+  tft.setCursor(142, 14);
+  tft.print("HDG ");
+  int heading = ((int)lround(mapHeadingDegrees) % 360 + 360) % 360;
+  if (heading < 100) tft.print('0');
+  if (heading < 10) tft.print('0');
+  tft.print(heading);
 }
 
 void setup() {
@@ -149,8 +161,11 @@ void setup() {
 }
 
 void loop() {
-  drawMap(lightTheme);
-  delay(5000);
-  drawMap(darkTheme);
-  delay(5000);
+  const float demoHeadings[] = {0, 45, 90, 135, 180, 225, 270, 315};
+  for (int i = 0; i < 8; i++) {
+    mapHeadingDegrees = demoHeadings[i];
+    viewport.headingDegrees = mapHeadingDegrees;
+    drawMap((i % 2) == 0 ? darkTheme : lightTheme);
+    delay(2500);
+  }
 }
