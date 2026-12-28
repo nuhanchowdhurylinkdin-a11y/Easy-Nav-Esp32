@@ -13,12 +13,26 @@
 #define TFT_BLK  4
 
 Adafruit_ST7789 tft(TFT_CS, TFT_DC, TFT_RST);
+GFXcanvas8 *mapCanvas = nullptr;
+
+constexpr uint8_t COLOR_BG = 0;
+constexpr uint8_t COLOR_THIN_ROAD = 1;
+constexpr uint8_t COLOR_BOLD_ROAD = 2;
+constexpr uint8_t COLOR_ROUTE = 3;
+constexpr uint8_t COLOR_TEXT = 4;
+constexpr uint8_t COLOR_DESTINATION = 5;
+constexpr uint8_t COLOR_WHITE = 6;
+constexpr uint8_t COLOR_TRAVELLED = 7;
+uint16_t displayPalette[8];
+uint16_t lightPalette[8];
+uint16_t darkPalette[8];
 
 struct Theme {
   uint16_t bg, thinRoad, boldRoad, route, text;
   const char *name;
 };
-Theme lightTheme;
+Theme lightTheme, darkTheme;
+const Theme *activeTheme = nullptr;
 
 // ---------- Road width (pixel) ----------
 const int THIN_W  = 3;
@@ -69,8 +83,10 @@ struct RoadLine {
 };
 RoadLine receivedRoads[MAX_ROADS];
 MapPoint receivedRoute[MAX_ROUTE_POINTS];
+float routeCumulativeMeters[MAX_ROUTE_POINTS];
 uint8_t receivedRoadCount = 0;
 uint8_t receivedRouteCount = 0;
+float routeProgressMeters = 0.0f;
 bool receivingMap = false;
 bool receivedMapComplete = false;
 struct LineInput {
@@ -91,8 +107,13 @@ String savedPassword;
 bool portalActive = false;
 bool stationWasConnected = false;
 bool tcpWasConnected = false;
+bool screenSaverActive = false;
+int8_t manualZoomSteps = 0;
+float carSpeedMps = 0.0f;
 uint32_t wifiStartedAt = 0;
 uint32_t lastTcpAttemptAt = 0;
+uint32_t lastActivityAt = 0;
+const uint32_t SCREEN_SAVER_TIMEOUT_MS = 60000;
 
 void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
@@ -139,8 +160,86 @@ void drawRoadLayer(Adafruit_GFX &surface, int16_t offsetX = 0, int16_t offsetY =
               major ? lightTheme.boldRoad : lightTheme.thinRoad, offsetX, offsetY);
   }
   if (receivedRouteCount >= 2) {
-    thickPath(surface, receivedRoute, receivedRouteCount, ROUTE_W,
-              lightTheme.route, offsetX, offsetY);
+    MapPoint segment[2];
+    for (uint8_t i = 0; i + 1 < receivedRouteCount; i++) {
+      const MapPoint &start = receivedRoute[i];
+      const MapPoint &end = receivedRoute[i + 1];
+      const float segmentStart = routeCumulativeMeters[i];
+      const float segmentEnd = routeCumulativeMeters[i + 1];
+      if (routeProgressMeters >= segmentEnd) {
+        segment[0] = start;
+        segment[1] = end;
+        thickPath(surface, segment, 2, ROUTE_W, COLOR_TRAVELLED,
+                  offsetX, offsetY);
+      } else if (routeProgressMeters > segmentStart) {
+        const float ratio = (routeProgressMeters - segmentStart) /
+                            (segmentEnd - segmentStart);
+        const MapPoint split = {
+          start.x + (end.x - start.x) * ratio,
+          start.y + (end.y - start.y) * ratio
+        };
+        segment[0] = start;
+        segment[1] = split;
+        thickPath(surface, segment, 2, ROUTE_W, COLOR_TRAVELLED,
+                  offsetX, offsetY);
+        segment[0] = split;
+        segment[1] = end;
+        thickPath(surface, segment, 2, ROUTE_W, lightTheme.route,
+                  offsetX, offsetY);
+      } else {
+        segment[0] = start;
+        segment[1] = end;
+        thickPath(surface, segment, 2, ROUTE_W, lightTheme.route,
+                  offsetX, offsetY);
+      }
+    }
+  }
+}
+
+void rebuildRouteDistances() {
+  routeProgressMeters = 0.0f;
+  if (receivedRouteCount == 0) return;
+  routeCumulativeMeters[0] = 0.0f;
+  for (uint8_t i = 1; i < receivedRouteCount; i++) {
+    const float dx = receivedRoute[i].x - receivedRoute[i - 1].x;
+    const float dy = receivedRoute[i].y - receivedRoute[i - 1].y;
+    routeCumulativeMeters[i] = routeCumulativeMeters[i - 1] + sqrtf(dx * dx + dy * dy);
+  }
+}
+
+void updateRouteProgress(float x, float y) {
+  if (receivedRouteCount < 2) return;
+  const float fromStartX = x - receivedRoute[0].x;
+  const float fromStartY = y - receivedRoute[0].y;
+  if (routeProgressMeters > 20.0f &&
+      fromStartX * fromStartX + fromStartY * fromStartY < 225.0f) {
+    routeProgressMeters = 0.0f;
+  }
+  float closestDistanceSquared = INFINITY;
+  float closestProgress = routeProgressMeters;
+  for (uint8_t i = 0; i + 1 < receivedRouteCount; i++) {
+    const MapPoint &a = receivedRoute[i];
+    const MapPoint &b = receivedRoute[i + 1];
+    const float dx = b.x - a.x;
+    const float dy = b.y - a.y;
+    const float lengthSquared = dx * dx + dy * dy;
+    if (lengthSquared <= 0.0001f) continue;
+    float t = ((x - a.x) * dx + (y - a.y) * dy) / lengthSquared;
+    t = fminf(1.0f, fmaxf(0.0f, t));
+    const float projectedX = a.x + t * dx;
+    const float projectedY = a.y + t * dy;
+    const float errorX = x - projectedX;
+    const float errorY = y - projectedY;
+    const float distanceSquared = errorX * errorX + errorY * errorY;
+    const float progress = routeCumulativeMeters[i] + sqrtf(lengthSquared) * t;
+    if (progress + 8.0f < routeProgressMeters) continue;
+    if (distanceSquared < closestDistanceSquared) {
+      closestDistanceSquared = distanceSquared;
+      closestProgress = progress;
+    }
+  }
+  if (closestDistanceSquared < INFINITY) {
+    routeProgressMeters = fmaxf(routeProgressMeters, closestProgress);
   }
 }
 
@@ -155,25 +254,42 @@ void drawDestination(Adafruit_GFX &surface, int16_t offsetX = 0, int16_t offsetY
   viewport.project(*destination, x, y);
   x -= offsetX; y -= offsetY;
   if (x < -12 || x >= surface.width() + 12 || y < 18 || y >= surface.height() + 12) return;
-  const uint16_t red = tft.color565(230, 50, 50);
-  surface.fillTriangle(x - 9, y - 4, x + 9, y - 4, x, y + 11, red);
-  surface.fillCircle(x, y - 8, 10, red);
-  surface.fillCircle(x, y - 8, 4, ST77XX_WHITE);
+  surface.fillTriangle(x - 9, y - 4, x + 9, y - 4, x, y + 11,
+                       COLOR_DESTINATION);
+  surface.fillCircle(x, y - 8, 10, COLOR_DESTINATION);
+  surface.fillCircle(x, y - 8, 4, COLOR_WHITE);
 }
 
 void drawCar(Adafruit_GFX &surface, int16_t x, int16_t y, float headingDegrees) {
   (void)headingDegrees;
-  surface.fillCircle(x, y, 13, ST77XX_WHITE);
-  surface.fillCircle(x, y, 10, lightTheme.route);
-  surface.fillTriangle(x, y - 13, x - 7, y + 7, x + 7, y + 7, ST77XX_WHITE);
+  surface.fillCircle(x, y, 13, COLOR_WHITE);
+  surface.fillCircle(x, y, 10, COLOR_ROUTE);
+  surface.fillTriangle(x, y - 13, x - 7, y + 7, x + 7, y + 7, COLOR_WHITE);
 }
 
 void drawWaitStatus(const char *message) {
-  tft.fillScreen(lightTheme.bg);
+  tft.fillScreen(displayPalette[COLOR_BG]);
   tft.setTextSize(2);
-  tft.setTextColor(lightTheme.text, lightTheme.bg);
+  tft.setTextColor(displayPalette[COLOR_TEXT], displayPalette[COLOR_BG]);
   tft.setCursor(42, 130);
   tft.print(message);
+}
+
+void flushMapCanvas() {
+  if (mapCanvas == nullptr || mapCanvas->getBuffer() == nullptr) return;
+
+  uint16_t row[240];
+  const uint8_t *pixels = mapCanvas->getBuffer();
+  tft.startWrite();
+  tft.setAddrWindow(0, 0, 240, 280);
+  for (int16_t y = 0; y < 280; y++) {
+    const uint8_t *source = pixels + (uint16_t)y * 240;
+    for (int16_t x = 0; x < 240; x++) {
+      row[x] = displayPalette[source[x] < 8 ? source[x] : COLOR_BG];
+    }
+    tft.writePixels(row, 240);
+  }
+  tft.endWrite();
 }
 
 void drawMap(const Theme &theme) {
@@ -182,26 +298,61 @@ void drawMap(const Theme &theme) {
     return;
   }
 
-  Adafruit_GFX &surface = tft;
-  Serial.println("MAP draw: clearing TFT");
+  if (mapCanvas == nullptr || mapCanvas->getBuffer() == nullptr) {
+    Serial.println("MAP draw failed: framebuffer unavailable");
+    drawWaitStatus("NO MAP BUFFER");
+    return;
+  }
+
+  Adafruit_GFX &surface = *mapCanvas;
   surface.fillScreen(theme.bg);
-  Serial.println("MAP draw: road and route geometry");
   drawRoadLayer(surface);
-  Serial.println("MAP draw: destination and vehicle");
   drawDestination(surface);
   drawCar(surface, viewport.centerX, viewport.carY, carHeadingDegrees);
 
   surface.setTextSize(2);
   surface.setTextColor(theme.text, theme.bg);
   surface.setCursor(14, 14);
-  surface.print("LIGHT");
+  surface.print(theme.name);
   surface.setCursor(142, 14);
   surface.print("HDG ");
   int heading = ((int)lroundf(carHeadingDegrees) % 360 + 360) % 360;
   if (heading < 100) surface.print('0');
   if (heading < 10) surface.print('0');
   surface.print(heading);
-  Serial.println("MAP draw: complete");
+  flushMapCanvas();
+}
+
+void setDisplayTheme(bool dark) {
+  activeTheme = dark ? &darkTheme : &lightTheme;
+  const uint16_t *source = dark ? darkPalette : lightPalette;
+  for (uint8_t i = 0; i < 8; i++) displayPalette[i] = source[i];
+
+  if (receivedMapComplete && receivedRouteCount >= 2) {
+    drawMap(*activeTheme);
+  } else {
+    drawWaitStatus(tcpWasConnected ? "WAIT ROUTE" : "WAIT PHONE");
+  }
+}
+
+void noteActivity() {
+  lastActivityAt = millis();
+  if (!screenSaverActive) return;
+
+  screenSaverActive = false;
+  digitalWrite(TFT_BLK, HIGH);
+  if (activeTheme != nullptr && receivedMapComplete && receivedRouteCount >= 2) {
+    drawMap(*activeTheme);
+  } else {
+    drawWaitStatus(tcpWasConnected ? "WAIT ROUTE" : "WAIT PHONE");
+  }
+  Serial.println("TFT awake: signal restored");
+}
+
+void updateViewportScale() {
+  const float speedScale = fminf(4.0f, fmaxf(1.0f, 1.0f + carSpeedMps * 0.045f));
+  const float manualScale = powf(1.2f, -(float)manualZoomSteps);
+  viewport.metersPerPixel = fminf(7.0f, fmaxf(0.5f, speedScale * manualScale));
 }
 
 void renderCarPosition() {
@@ -215,7 +366,9 @@ void renderCarPosition() {
 // M                 start a fresh map snapshot
 // R,class,x,y,...   add one road (class 2 major, class 1 minor)
 // N,x,y,...         append route points
-// P,x,y,heading     set car position in local metres and heading in degrees
+// P,x,y,heading,speed set position, heading and speed in local coordinates
+// C,L / C,D          switch the display theme to light or dark
+// Z,level            manual zoom offset from the phone app (-4 to +4)
 // E                 finish the snapshot and draw it
 // W,RESET           erase saved Wi-Fi credentials and restart setup AP
 
@@ -264,15 +417,34 @@ void sendReply(const char *message) {
 
 void processLine(char *line, bool overTcp) {
   replyOverTcp = overTcp;
-  if (strcmp(line, "W,RESET") == 0) {
+  if (strcmp(line, "C,D") == 0 || strcmp(line, "C,L") == 0) {
+    noteActivity();
+    setDisplayTheme(strcmp(line, "C,D") == 0);
+    sendReply("OK C");
+  } else if (strncmp(line, "Z,", 2) == 0) {
+    int requestedLevel = 0;
+    if (sscanf(line, "Z,%d", &requestedLevel) == 1) {
+      manualZoomSteps = (int8_t)constrain(requestedLevel, -4, 4);
+      updateViewportScale();
+      noteActivity();
+      if (receivedMapComplete && receivedRouteCount >= 2 && activeTheme != nullptr) {
+        drawMap(*activeTheme);
+      }
+      sendReply("OK Z");
+    } else {
+      sendReply("ERR: use Z,level");
+    }
+  } else if (strcmp(line, "W,RESET") == 0) {
     sendReply("OK RESET; clearing Wi-Fi and restarting");
     preferences.clear();
     WiFi.disconnect(true, true);
     delay(300);
     ESP.restart();
   } else if (strcmp(line, "M") == 0) {
+    noteActivity();
     receivedRoadCount = 0;
     receivedRouteCount = 0;
+    routeProgressMeters = 0.0f;
     receivingMap = true;
     receivedMapComplete = false;
     viewport.originX = 0;
@@ -289,6 +461,7 @@ void processLine(char *line, bool overTcp) {
                          MAX_ROAD_POINTS, count, true, roadClass)) {
         sendReply("ERR: invalid R geometry");
       } else {
+        noteActivity();
         receivedRoads[receivedRoadCount].roadClass = roadClass;
         receivedRoads[receivedRoadCount].count = count;
         receivedRoadCount++;
@@ -305,34 +478,45 @@ void processLine(char *line, bool overTcp) {
       Serial.printf("Route chunk rejected; existing points=%u\n", receivedRouteCount);
       sendReply("ERR: invalid N geometry or route full");
     } else {
+      noteActivity();
       receivedRouteCount += count;
       if (!overTcp) Serial.println("RX USB: N");
       sendReply("OK N");
     }
   } else if (strncmp(line, "P,", 2) == 0) {
-    float x, y, heading;
-    if (sscanf(line, "P,%f,%f,%f", &x, &y, &heading) == 3 &&
+    float x, y, heading, speedMps = 0.0f;
+    const int fields = sscanf(line, "P,%f,%f,%f,%f", &x, &y, &heading, &speedMps);
+    if (fields >= 3 &&
         isfinite(x) && isfinite(y) && isfinite(heading) &&
+        isfinite(speedMps) && speedMps >= 0.0f &&
         fabsf(x) <= 100000.0f && fabsf(y) <= 100000.0f) {
       carMapX = x;
       carMapY = y;
       carHeadingDegrees = fmodf(heading, 360.0f);
       if (carHeadingDegrees < 0) carHeadingDegrees += 360.0f;
+      const bool wasMoving = carSpeedMps >= 0.5f;
+      carSpeedMps = speedMps;
       viewport.originX = carMapX;
       viewport.originY = carMapY;
       viewport.headingDegrees = carHeadingDegrees;
+      updateViewportScale();
+      if (receivedMapComplete) updateRouteProgress(carMapX, carMapY);
+      if (speedMps >= 0.5f) noteActivity();
       sendReply("OK P");
       if (!receivingMap || receivedMapComplete) {
-        if (overTcp) {
+        if (overTcp && (speedMps >= 0.5f || wasMoving)) {
           positionDirty = true;
-        } else {
+        } else if (!overTcp && (speedMps >= 0.5f || wasMoving)) {
           renderCarPosition();
         }
       }
     } else {
-      sendReply("ERR: use P,x,y,heading");
+      sendReply("ERR: use P,x,y,heading,speed");
     }
   } else if (strcmp(line, "E") == 0 && receivingMap && !receivedMapComplete) {
+    noteActivity();
+    rebuildRouteDistances();
+    updateRouteProgress(carMapX, carMapY);
     Serial.printf("MAP E accepted: routePoints=%u roads=%u\n",
                   receivedRouteCount, receivedRoadCount);
     receivedMapComplete = true;
@@ -432,6 +616,7 @@ void maintainWifiAndTcp() {
       networkInput.overflow = false;
       stationWasConnected = false;
       tcpWasConnected = false;
+      wifiStartedAt = now;
       Serial.println("Wi-Fi disconnected");
       drawWaitStatus("WAIT PHONE");
     }
@@ -446,6 +631,7 @@ void maintainWifiAndTcp() {
 
   if (!stationWasConnected) {
     stationWasConnected = true;
+    wifiStartedAt = now;
     Serial.print("Wi-Fi connected; device IP ");
     Serial.print(WiFi.localIP());
     Serial.print("; gateway ");
@@ -456,7 +642,6 @@ void maintainWifiAndTcp() {
     setupServer.stop();
     WiFi.softAPdisconnect(true);
     portalActive = false;
-    WiFi.mode(WIFI_STA);
   }
 
   if (phoneClient.connected()) {
@@ -483,11 +668,13 @@ void maintainWifiAndTcp() {
     const IPAddress serverAddress = WiFi.gatewayIP();
     Serial.print("Connecting to phone server ");
     Serial.println(serverAddress);
+    phoneClient.stop();
     if (phoneClient.connect(serverAddress, 3333)) {
       phoneClient.setNoDelay(true);
       tcpWasConnected = true;
+      noteActivity();
       Serial.println("TCP connected");
-      drawWaitStatus("WAIT ROUTE");
+      drawWaitStatus(tcpWasConnected ? "WAIT ROUTE" : "WAIT PHONE");
       Serial.println("TFT status drawn: WAIT ROUTE");
       phoneClient.println("HELLO,1");
     } else {
@@ -506,16 +693,49 @@ void setup() {
   tft.setRotation(0);
   tft.setSPISpeed(40000000);  // noise hole 20000000 din
 
+  lightPalette[COLOR_BG] = tft.color565(245, 243, 238);
+  lightPalette[COLOR_THIN_ROAD] = tft.color565(185, 185, 185);
+  lightPalette[COLOR_BOLD_ROAD] = tft.color565(140, 140, 145);
+  lightPalette[COLOR_ROUTE] = tft.color565(20, 100, 240);
+  lightPalette[COLOR_TEXT] = tft.color565(40, 40, 40);
+  lightPalette[COLOR_DESTINATION] = tft.color565(230, 50, 50);
+  lightPalette[COLOR_WHITE] = ST77XX_WHITE;
+  lightPalette[COLOR_TRAVELLED] = tft.color565(66, 76, 88);
+
+  darkPalette[COLOR_BG] = tft.color565(18, 22, 30);
+  darkPalette[COLOR_THIN_ROAD] = tft.color565(78, 84, 96);
+  darkPalette[COLOR_BOLD_ROAD] = tft.color565(132, 140, 153);
+  darkPalette[COLOR_ROUTE] = tft.color565(45, 135, 255);
+  darkPalette[COLOR_TEXT] = tft.color565(232, 235, 240);
+  darkPalette[COLOR_DESTINATION] = tft.color565(245, 75, 75);
+  darkPalette[COLOR_WHITE] = ST77XX_WHITE;
+  darkPalette[COLOR_TRAVELLED] = tft.color565(108, 118, 132);
+
+  mapCanvas = new GFXcanvas8(240, 280);
+  Serial.printf("TFT framebuffer: %s, free heap=%u\n",
+                mapCanvas->getBuffer() != nullptr ? "ready" : "allocation failed",
+                (unsigned int)ESP.getFreeHeap());
+
   lightTheme = {
-    tft.color565(245, 243, 238),  // background
-    tft.color565(185, 185, 185),  // thin road
-    tft.color565(140, 140, 145),  // bold road
-    tft.color565(20, 100, 240),   // route
-    tft.color565(40, 40, 40),     // text
+    COLOR_BG,
+    COLOR_THIN_ROAD,
+    COLOR_BOLD_ROAD,
+    COLOR_ROUTE,
+    COLOR_TEXT,
     "LIGHT"
   };
+  darkTheme = {
+    COLOR_BG,
+    COLOR_THIN_ROAD,
+    COLOR_BOLD_ROAD,
+    COLOR_ROUTE,
+    COLOR_TEXT,
+    "DARK"
+  };
+  setDisplayTheme(false);
 
   drawWaitStatus("WAIT PHONE");
+  lastActivityAt = millis();
   preferences.begin("navwifi", false);
   savedSsid = preferences.getString("ssid", "");
   savedPassword = preferences.getString("password", "");
@@ -541,6 +761,11 @@ void loop() {
   // the newest one. This prevents a stale-position backlog from building up.
   if (positionDirty) {
     positionDirty = false;
-    renderCarPosition();
+    if (!screenSaverActive) renderCarPosition();
+  }
+  if (!screenSaverActive && millis() - lastActivityAt >= SCREEN_SAVER_TIMEOUT_MS) {
+    screenSaverActive = true;
+    digitalWrite(TFT_BLK, LOW);
+    Serial.println("TFT screen saver: no movement or user command for 60 seconds");
   }
 }
